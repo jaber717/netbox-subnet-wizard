@@ -124,6 +124,14 @@ sudo /opt/netbox/venv/bin/pip install --no-build-isolation \
   "git+https://github.com/<your-org>/netbox-subnet-wizard.git@v0.2.0rc1"
 ```
 
+No PyPI at all (proxy SSL inspection, air-gapped): the build backend ships in this repo.
+
+```bash
+cd netbox-subnet-wizard
+/opt/netbox/venv/bin/pip install --no-index --find-links contrib/wheels --require-hashes -r contrib/wheels/build-requirements.txt
+/opt/netbox/venv/bin/pip install --no-index --no-build-isolation --no-deps .
+```
+
 Record the same `git+https://...@v0.2.0rc1` line in `/opt/netbox/local_requirements.txt` so
 `upgrade.sh` reinstalls it. Behind an SSL-inspecting proxy, point git and pip at the corporate CA
 (`git config --global http.sslCAInfo <ca.pem>`, `PIP_CERT=<ca.pem>`) and export `https_proxy`.
