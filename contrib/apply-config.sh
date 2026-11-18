@@ -8,13 +8,18 @@
 set -euo pipefail
 
 NB="${1:-/opt/netbox}"
-CFG="$NB/netbox/netbox/configuration.py"
+CFG_PATH="$NB/netbox/netbox/configuration.py"
+# The file is often a symlink (e.g. to /etc/netbox/configuration.py): edit the real file,
+# never replace the link, and keep its owner and mode.
+CFG="$(readlink -f "$CFG_PATH" 2>/dev/null || true)"
 PY="$NB/venv/bin/python"
 BLOCK="$(cd "$(dirname "$0")" && pwd)/netbox_config_block.py"
 BEGIN='# >>> netbox-subnet-wizard managed block'
 END='# <<< netbox-subnet-wizard managed block <<<'
 
-[ -f "$CFG" ]   || { echo "ERROR: $CFG not found. Pass the NetBox path, e.g. /opt/netbox-4.6.9"; exit 1; }
+[ -n "$CFG" ] && [ -f "$CFG" ] || { echo "ERROR: $CFG_PATH not found (or a broken symlink). Pass the NetBox path, e.g. /opt/netbox-4.6.9"; exit 1; }
+echo "configuration.py: $CFG_PATH -> $CFG"
+CFG_OWNER=$(stat -c %u:%g "$CFG"); CFG_MODE=$(stat -c %a "$CFG")
 [ -x "$PY" ]    || { echo "ERROR: $PY not found"; exit 1; }
 [ -f "$BLOCK" ] || { echo "ERROR: $BLOCK not found"; exit 1; }
 
@@ -26,6 +31,7 @@ echo "Backup: $BAK"
 sed -i "\|^$BEGIN|,\|^$END|d" "$CFG"
 printf '\n' >> "$CFG"
 cat "$BLOCK" >> "$CFG"
+chown "$CFG_OWNER" "$CFG"; chmod "$CFG_MODE" "$CFG"
 
 if (cd "$NB/netbox" && "$PY" manage.py check >/tmp/netbox-config-check.log 2>&1); then
     echo "OK: configuration check passed."
@@ -39,7 +45,7 @@ PYEOF
     ) 2>/dev/null || true
     echo "Next: sudo systemctl restart netbox netbox-rq"
 else
-    cp -p "$BAK" "$CFG"
+    cp -p "$BAK" "$CFG"; chown "$CFG_OWNER" "$CFG"; chmod "$CFG_MODE" "$CFG"
     echo "FAILED: configuration check failed; original configuration restored from $BAK"
     echo "Details: /tmp/netbox-config-check.log"
     tail -5 /tmp/netbox-config-check.log
