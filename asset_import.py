@@ -6,7 +6,7 @@ rack, manufacturer, device type, role, platform, tenant, device, management
 interface, IP) and links it. One bad row never stops the others.
 
 Leave "Commit changes" off for a preview: NetBox rolls everything back.
-Needs no extra Python packages. Written for NetBox 4.6. Version 1.7.
+Needs no extra Python packages. Written for NetBox 4.6. Version 1.8.
 """
 
 import csv
@@ -940,6 +940,13 @@ def parse_prefix(text, mask=""):
     return face.network, face.ip == face.network.network_address
 
 
+def vlan_text(r, extra=()):
+    """The description NetBox gets: 'DQ-INNER | VLAN 10 | QA Team'."""
+    vlan = r.get("vlan", "")
+    parts = [r.get("zone"), f"VLAN {vlan}" if vlan.isdigit() else vlan, r.get("description"), r.get("team"), *extra]
+    return " | ".join(p for p in parts if p)
+
+
 class PrefixImport(Script):
     class Meta:
         name = "Prefix Import (only the missing ones)"
@@ -995,9 +1002,7 @@ class PrefixImport(Script):
             values["status"] = PREFIX_STATUS_LOOKUP.get(norm(r["status"]), "active")
             if norm(r["status"]) not in PREFIX_STATUS_LOOKUP:
                 warn(f"status '{r['status']}' not recognised, set to active")
-        vlan = r.get("vlan", "")
-        parts = [r.get("zone"), f"VLAN {vlan}" if vlan.isdigit() else vlan, r.get("description"), r.get("team"), *extra]
-        text = " | ".join(p for p in parts if p)
+        text = vlan_text(r, extra)
         if len(text) > 200:
             warn("description cut at 200 characters")
         prefix = Prefix(prefix=str(net), description=text[:200], **values)
@@ -1232,6 +1237,31 @@ class VlanMatch(Script):
         commit_default = False
         job_timeout = 1800
 
+    workbook = WorkbookVar(label="File (.xlsx or .csv)", required=False,
+                           description="Your prefix list. Used for prefixes whose description in NetBox has no VLAN.")
+    fill = BooleanVar(label="Fill empty descriptions", default=False,
+                      description="Prefixes with no description at all take the one from the file.")
+
+    def from_file(self, workbook):
+        """{network: description} of the file."""
+        try:
+            sheets = read_file(workbook)
+        except (zipfile.BadZipFile, KeyError, ValueError, csv.Error, ElementTree.ParseError) as exc:
+            raise AbortScript(f"Cannot read this file: {exc}.") from exc
+        texts = {}
+        for _sheet, rows, _remarks in sheets:
+            head, columns = PrefixImport.columns_of(rows)
+            for number in sorted(n for n in rows if head is not None and n > head):
+                r = {k: re.sub(r"\s+", " ", rows[number][c]) for c, k in columns.items()
+                     if c in rows[number] and rows[number][c].lower() not in JUNK}
+                try:
+                    texts.setdefault(parse_prefix(r.get("prefix", ""), r.get("mask", ""))[0], vlan_text(r))
+                except ValueError:
+                    continue
+        if not texts:
+            raise AbortScript("No prefix column was found in this file.")
+        return texts
+
     @staticmethod
     def read(description):
         """-> list of (zone, vid, name) in the order written."""
@@ -1286,9 +1316,20 @@ class VlanMatch(Script):
             self.tag = Tag(name="vlan-match", slug="vlan-match", color="ff9800")
             self.tag.full_clean()
             self.tag.save()
+        texts = self.from_file(data["workbook"]) if data.get("workbook") else {}
         count, rows, without, users = Counter(), [], [], {}
         for prefix in Prefix.objects.select_related("vlan", "vlan__group"):
-            found = self.read(prefix.description)
+            found, source = self.read(prefix.description), ""
+            text = texts.get(ipaddress.ip_network(str(prefix.prefix.cidr)), "")
+            if not found and not prefix.vlan_id:
+                found = self.read(text)
+                source = "VLAN from the file" if found else ""
+            if data.get("fill") and text and not prefix.description:
+                prefix.snapshot()
+                prefix.description = text[:200]
+                prefix.full_clean()
+                prefix.save()
+                count["descriptions filled"] += 1
             if not found:
                 if prefix.vlan_id:
                     count["already linked"] += 1
@@ -1321,7 +1362,7 @@ class VlanMatch(Script):
             count[outcome] += 1
             main = prefix.vlan
             also = [f"{v.vid} in {v.group}" for v in vlans if v != main]
-            note = "; ".join(([f"also VLAN {', '.join(also)}"] if also else []) + warnings)
+            note = "; ".join(([source] if source else []) + ([f"also VLAN {', '.join(also)}"] if also else []) + warnings)
             rows.append((outcome, prefix.prefix, f"{main.vid} {main.name}", main.group, note))
             if outcome == "linked" or warnings:
                 (self.log_warning if warnings else self.log_success)(
@@ -1335,10 +1376,12 @@ class VlanMatch(Script):
                 self.log_warning(f"VLAN {v.vid} {v.name} ({v.group}): {', '.join(p)}")
                 rows.append(("SEVERAL SUBNETS", ", ".join(p), f"{v.vid} {v.name}", v.group, ""))
         if without:
-            self.log_info(f"**No VLAN in the description**: {len(without)}")
+            self.log_info(f"**No VLAN found**: {len(without)}")
             for p in without:
-                self.log_info(f"{p.prefix}: {p.description or 'no description'}")
-                rows.append(("no VLAN", p.prefix, "", "", p.description))
+                known = ipaddress.ip_network(str(p.prefix.cidr)) in texts
+                where = "" if not texts else ", in the file without a VLAN" if known else ", not in the file"
+                self.log_info(f"{p.prefix}: {p.description or 'no description'}{where}")
+                rows.append(("no VLAN", p.prefix, "", "", (p.description or "no description") + where))
             count["without a VLAN"] = len(without)
         self.log_info("New: " + (", ".join(f"{n} {k}" for k, n in self.made.items()) or "nothing"))
         self.log_info("**Result**: " + ", ".join(f"{n} {k}" for k, n in count.items()))
