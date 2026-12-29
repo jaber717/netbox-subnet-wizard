@@ -37,5 +37,6 @@ else:
         sys.exit("FAIL: NetBox could not load the script: %s" % module.error)
     version = data.decode().split("Version ")[1].split("\n")[0].rstrip(".")
     print("PASS: Asset Import %s %s" % (version, "updated" if old else "installed"))
-    print("Open: /extras/scripts/%s/" % script.pk)
+    for script in module.scripts.filter(is_executable=True).order_by("name"):
+        print("Open: /extras/scripts/%s/  %s" % (script.pk, script.name))
 ' < "$file"

@@ -6,7 +6,7 @@ rack, manufacturer, device type, role, platform, tenant, device, management
 interface, IP) and links it. One bad row never stops the others.
 
 Leave "Commit changes" off for a preview: NetBox rolls everything back.
-Needs no extra Python packages. Written for NetBox 4.6. Version 1.3.
+Needs no extra Python packages. Written for NetBox 4.6. Version 1.4.
 """
 
 import csv
@@ -31,8 +31,8 @@ from dcim.models import (
     Device, DeviceRole, DeviceType, Interface, Location, Manufacturer, Platform, Rack, Site,
 )
 from extras.models import CustomField, Tag
-from extras.scripts import BooleanVar, FileVar, IntegerVar, Script, StringVar
-from ipam.models import IPAddress, Prefix
+from extras.scripts import BooleanVar, FileVar, IntegerVar, ObjectVar, Script, StringVar
+from ipam.models import VRF, IPAddress, Prefix, Role
 from tenancy.models import Tenant
 from utilities.exceptions import AbortScript
 
@@ -290,19 +290,20 @@ def read_xlsx(stream):
         yield sheet.get("name"), rows, remarks
 
 
-def find_header(rows):
+def find_header(rows, lookup=None, rank=None, need=("name", "serial"), least=2):
     """The row, among the first 20, that names the most known columns."""
+    lookup, rank = lookup or COLUMN_LOOKUP, rank or COLUMN_RANK
     best, best_map = None, {}
     for number in sorted(rows)[:20]:
         best_of = {}
         for col, text in rows[number].items():
-            key = COLUMN_LOOKUP.get(norm(text))
+            key = lookup.get(norm(text))
             if key and not is_secret(text):
-                best_of[key] = min(best_of.get(key, (999, 0)), (COLUMN_RANK[norm(text)], col))
+                best_of[key] = min(best_of.get(key, (999, 0)), (rank[norm(text)], col))
         found = {col: key for key, (_, col) in best_of.items()}
         if len(found) > len(best_map):
             best, best_map = number, found
-    if len(best_map) >= 2 and {"name", "serial"} & set(best_map.values()):
+    if len(best_map) >= least and set(need) & set(best_map.values()):
         return best, best_map
     return None, {}
 
@@ -358,6 +359,23 @@ def why(exc):
             return "; ".join(f"{k}: {' '.join(v)}" for k, v in exc.message_dict.items())
         return " ".join(exc.messages)
     return str(exc).strip().splitlines()[0]
+
+
+def prepare(script, needed, workbook):
+    """Checks shared by both scripts, then the sheets of the workbook."""
+    # A script runs with full rights, so check that the person has them too.
+    user = getattr(getattr(script, "request", None), "user", None)
+    missing = [p for p in needed if user and not user.has_perm(p)]
+    if missing:
+        raise AbortScript("Your account may not make these changes, nothing was done. Missing: " + ", ".join(missing))
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", [IMPORT_LOCK])
+        if not cursor.fetchone()[0]:
+            raise AbortScript("Another asset import is running. Wait for it to finish, then run again.")
+    try:
+        return list(read_xlsx(workbook))
+    except (zipfile.BadZipFile, KeyError, ValueError, ElementTree.ParseError) as exc:
+        raise AbortScript(f"Cannot read this file: {exc}. Save it from Excel as .xlsx without a password.") from exc
 
 
 class AssetImport(Script):
@@ -719,24 +737,11 @@ class AssetImport(Script):
         self.where = self.diff = ""
         for key, value in (("default_site", ""), ("require_ip", False), ("copy_columns", "")):
             data.setdefault(key, value)
-        # A script runs with full rights, so check that the person has them too.
         needed = [f"dcim.{a}_{m}" for m in ("device", "interface") for a in ("add", "change")] + [
             "ipam.add_ipaddress", "ipam.change_ipaddress", "tenancy.add_tenant", "extras.add_customfield",
             "extras.add_tag"] + [f"dcim.add_{m}" for m in (
                 "site", "location", "rack", "manufacturer", "devicetype", "devicerole", "platform")]
-        user = getattr(getattr(self, "request", None), "user", None)
-        missing = [p for p in needed if user and not user.has_perm(p)]
-        if missing:
-            raise AbortScript("Your account may not make these changes, nothing was done. Missing: "
-                              + ", ".join(missing))
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", [IMPORT_LOCK])
-            if not cursor.fetchone()[0]:
-                raise AbortScript("Another asset import is running. Wait for it to finish, then run again.")
-        try:
-            sheets = list(read_xlsx(data["workbook"]))
-        except (zipfile.BadZipFile, KeyError, ValueError, ElementTree.ParseError) as exc:
-            raise AbortScript(f"Cannot read this file: {exc}. Save it from Excel as .xlsx without a password.") from exc
+        sheets = prepare(self, needed, data["workbook"])
         self.tag = Tag.objects.filter(slug="asset-import").first() or self.make(
             Tag, name="asset-import", slug="asset-import", color="2196f3")
 
@@ -843,4 +848,199 @@ class AssetImport(Script):
         writer.writerow(("result", "sheet", "row", "name", "serial", "reason"))
         writer.writerows(("NOT IMPORTED", *x) for x in review)
         writer.writerows(("imported, check", *x) for x in notes)
+        return out.getvalue()
+
+
+# --------------------------------------------------------------------------
+#                                 Prefixes
+# --------------------------------------------------------------------------
+PREFIX_COLUMNS = {
+    "prefix": "prefix, subnet, cidr, network, network address, subnet address, ip subnet, ip network, "
+              "network/mask, subnet/mask, ip range, range, ip address, ip, "
+              "الشبكة, السبنت, عنوان الشبكة, سبنت",
+    "mask": "mask, subnet mask, netmask, network mask, prefix length, length, القناع",
+    "vrf": "vrf, vrf name",
+    "site": "site, data center, datacenter, dc, location, الموقع, الداتا سنتر",
+    "tenant": "tenant, environment, env, البيئة",
+    "role": "role, prefix role, function",
+    "zone": "zone, security zone, الزون",
+    "vlan": "vlan, vlan id, vid, vlan no, vlan number, رقم الفلان",
+    "status": "status, state, الحالة",
+    "description": "description, desc, name, network name, subnet name, vlan name, purpose, usage, used for, "
+                   "الوصف, الاسم, الاستخدام",
+    "team": "team, owner, department, الفريق, المالك, القسم",
+}
+PREFIX_STATUSES = {"container": "container, summary, supernet", "active": "active, used, in use, up, فعال, مستخدم",
+                   "reserved": "reserved, reserve, free, available, planned, محجوز",
+                   "deprecated": "deprecated, old, retired, decommissioned"}
+PREFIX_LOOKUP, PREFIX_STATUS_LOOKUP = table(PREFIX_COLUMNS), table(PREFIX_STATUSES)
+PREFIX_RANK = {norm(a): n for names in PREFIX_COLUMNS.values() for n, a in enumerate(names.split(","))}
+
+
+def parse_prefix(text, mask=""):
+    """'10.1.1.0/24', '10.1.1.0 255.255.255.0', '10.1.1.0-10.1.1.255' or address + mask cell -> (network, exact)."""
+    text = re.sub(r"\s*([/-])\s*", r"\1", text.replace("\\", "/").replace("–", "-").strip())
+    if "-" in text:
+        first, last = (ipaddress.ip_address(x) for x in text.split("-", 1))
+        nets = list(ipaddress.summarize_address_range(first, last))
+        if len(nets) != 1:
+            raise ValueError("this range is not one single prefix")
+        return nets[0], True
+    if "/" not in text and " " in text:
+        text = "/".join(text.split(None, 1))
+    if "/" not in text:
+        mask = mask.strip().lstrip("/")
+        if not mask:
+            raise ValueError("no mask")
+        text = f"{text}/{mask}"
+    face = ipaddress.ip_interface(text)
+    return face.network, face.ip == face.network.network_address
+
+
+class PrefixImport(Script):
+    class Meta:
+        name = "Prefix Import (only the missing ones)"
+        description = "Upload the prefix .xlsx. Adds what NetBox lacks, never changes what it has. Commit off = preview."
+        commit_default = False
+        job_timeout = 1800
+
+    workbook = WorkbookVar(label="Excel file (.xlsx)", description="The whole list. Existing prefixes are skipped.")
+    vrf = ObjectVar(model=VRF, label="VRF", required=False,
+                    description="For rows whose file does not name a VRF. Empty = Global.")
+
+    def known(self, model, name):
+        if model not in self.names:
+            self.names[model] = {}
+            for obj in model.objects.all():
+                self.names[model].setdefault(squash(obj.name), obj)
+        return self.names[model].get(squash(name))
+
+    def columns_of(self, rows):
+        head, columns = find_header(rows, PREFIX_LOOKUP, PREFIX_RANK, ("prefix",), 1)
+        if head is not None:
+            return head, columns
+        hits = Counter(c for cells in rows.values() for c, v in cells.items()
+                       if re.fullmatch(r"\d+\.\d+\.\d+\.\d+/\d+", v))
+        if hits and hits.most_common(1)[0][1] >= 3:
+            return 0, {hits.most_common(1)[0][0]: "prefix"}
+        return None, {}
+
+    def add(self, net, r, warn):
+        extra = []
+        values = {"vrf": self.default_vrf}
+        if r.get("vrf") and norm(r["vrf"]) not in ("global", "default"):
+            values["vrf"] = self.known(VRF, r["vrf"])
+            if not values["vrf"]:
+                raise Reject(f"VRF {r['vrf']} is not in NetBox")
+        elif r.get("vrf"):
+            values["vrf"] = None
+        for key, model in (("site", Site), ("tenant", Tenant), ("role", Role)):
+            if r.get(key):
+                obj = self.known(model, r[key])
+                if obj:
+                    values["scope" if key == "site" else key] = obj
+                else:
+                    extra.append(r[key])
+                    warn(f"{key} '{r[key]}' is not in NetBox, kept in the description")
+        if "tenant" not in values:
+            parents = Prefix.objects.filter(vrf=values["vrf"], prefix__net_contains=str(net), tenant__isnull=False)
+            parent = max(parents, key=lambda p: p.prefix.prefixlen, default=None)
+            if parent:
+                values["tenant"] = parent.tenant
+        if r.get("status"):
+            values["status"] = PREFIX_STATUS_LOOKUP.get(norm(r["status"]), "active")
+            if norm(r["status"]) not in PREFIX_STATUS_LOOKUP:
+                warn(f"status '{r['status']}' not recognised, set to active")
+        vlan = r.get("vlan", "")
+        parts = [r.get("zone"), f"VLAN {vlan}" if vlan.isdigit() else vlan, r.get("description"), r.get("team"), *extra]
+        text = " | ".join(p for p in parts if p)
+        if len(text) > 200:
+            warn("description cut at 200 characters")
+        prefix = Prefix(prefix=str(net), description=text[:200], **values)
+        prefix.full_clean()
+        prefix.save()
+        prefix.tags.add(self.tag)
+        return prefix
+
+    def run(self, data, commit):
+        self.names, self.default_vrf = {}, data.get("vrf")
+        sheets = prepare(self, ["ipam.add_prefix", "extras.add_tag"], data["workbook"])
+        self.tag = Tag.objects.filter(slug="prefix-import").first()
+        if not self.tag:
+            self.tag = Tag(name="prefix-import", slug="prefix-import", color="4caf50")
+            self.tag.full_clean()
+            self.tag.save()
+        existing = {}
+        for p in Prefix.objects.select_related("vrf"):
+            existing.setdefault(str(p.prefix.cidr), []).append(p.vrf)
+        self.log_info("NetBox has now: " + (", ".join(f"{n} in {v}" for v, n in Counter(
+            str(v or "Global") for vrfs in existing.values() for v in vrfs).items()) or "no prefixes"))
+
+        seen, rows_out, count, skipped = {}, [], Counter(), 0
+        for sheet, rows, _remarks in sheets:
+            head, columns = self.columns_of(rows)
+            if head is None:
+                if rows:
+                    self.log_warning(f"Sheet **{sheet}** skipped: no prefix or subnet column found.")
+                continue
+            titles = rows.get(head, {})
+            if head:
+                self.log_info(f"Sheet **{sheet}**, header on row {head}: " +
+                              ", ".join(f"{titles[c]} → `{k}`" for c, k in sorted(columns.items())))
+                other = [t for c, t in titles.items() if c not in columns]
+                if other:
+                    self.log_info("Not used: " + ", ".join(other))
+            else:
+                self.log_warning(f"Sheet **{sheet}** has no header row, only the prefix column is used.")
+            for number in sorted(n for n in rows if n > head):
+                r = {k: re.sub(r"\s+", " ", rows[number][c]) for c, k in columns.items()
+                     if c in rows[number] and rows[number][c].lower() not in JUNK}
+                if not r.get("prefix"):
+                    skipped += 1
+                    continue
+                where, warnings = f"{sheet} row {number}", []
+                try:
+                    net, exact = parse_prefix(r["prefix"], r.get("mask", ""))
+                except ValueError as exc:
+                    count["to review"] += 1
+                    rows_out.append(("NOT ADDED", sheet, number, r["prefix"], str(exc)))
+                    self.log_failure(f"{where} **{r['prefix']}**: {exc}")
+                    continue
+                named = r.get("vrf") or self.default_vrf
+                key = (str(net), squash(named) if named else "")
+                if key in seen:
+                    count["repeated in the file"] += 1
+                    rows_out.append(("repeated", sheet, number, str(net), f"first at {seen[key]}"))
+                    continue
+                seen[key] = where
+                vrfs = existing.get(str(net), [])
+                names = {squash(v.name) if v else "" for v in vrfs}
+                wanted = "" if not named or norm(named) in ("global", "default") else squash(named)
+                if vrfs and (not named or wanted in names):
+                    count["already in NetBox"] += 1
+                    continue
+                if not exact:
+                    warnings.append(f"file says {r['prefix']}, which is a host address; added as {net}")
+                try:
+                    with transaction.atomic():
+                        prefix = self.add(net, r, warnings.append)
+                except (Reject, ValidationError, DatabaseError) as exc:
+                    count["to review"] += 1
+                    rows_out.append(("NOT ADDED", sheet, number, str(net), why(exc)))
+                    self.log_failure(f"{where} **{net}**: {why(exc)}")
+                    continue
+                count["added"] += 1
+                rows_out.append(("added", sheet, number, str(net), "; ".join([prefix.description, *warnings])))
+                line = f"{where} **{net}**: added, {prefix.description or 'no description'}"
+                (self.log_warning if warnings else self.log_success)(
+                    "; ".join([line, *warnings]), obj=prefix if commit else None)
+        if skipped:
+            self.log_info(f"{skipped} rows without a prefix were ignored.")
+        self.log_info("**Result**: " + (", ".join(f"{v} {k}" for k, v in count.items()) or "nothing found"))
+        if not commit:
+            self.log_warning("PREVIEW ONLY. Nothing was saved. Tick **Commit changes** to add them.")
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(("result", "sheet", "row", "prefix", "detail"))
+        writer.writerows(rows_out)
         return out.getvalue()
