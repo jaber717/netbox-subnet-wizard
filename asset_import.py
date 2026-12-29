@@ -6,7 +6,7 @@ rack, manufacturer, device type, role, platform, tenant, device, management
 interface, IP) and links it. One bad row never stops the others.
 
 Leave "Commit changes" off for a preview: NetBox rolls everything back.
-Needs no extra Python packages. Written for NetBox 4.6. Version 1.4.
+Needs no extra Python packages. Written for NetBox 4.6. Version 1.5.
 """
 
 import csv
@@ -196,6 +196,43 @@ def number_text(raw, code="", epoch=datetime.date(1899, 12, 30)):
     return format(Decimal(repr(float(raw))), "f")
 
 
+def read_csv(raw):
+    """A CSV saved by Excel: UTF-8, Unicode or Arabic Windows; comma, semicolon, tab or pipe."""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = raw.decode("utf-16")
+    else:
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("cp1256", errors="replace")
+    if "\x00" in text:
+        raise ValueError("it is neither an .xlsx nor a .csv file")
+    lines = [x for x in text.splitlines()[:30] if x.strip()]
+    declared = re.fullmatch(r"sep=(.)", lines[0].strip()) if lines else None
+    delimiter = declared.group(1) if declared else max(",;\t|", key=lambda d: sum(x.count(d) for x in lines))
+    rows, remarks = {}, {}
+    for number, record in enumerate(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter), 1):
+        cells = {}
+        for at, value in enumerate(record):
+            value = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]", "", value)
+            value = re.sub(r'^="(.*)"$', r"\1", value.replace("\xa0", " ").strip())
+            if re.fullmatch(r"\d(\.\d+)?E\+\d+", value, re.I):
+                remarks[number, at] = "lost"
+            if value:
+                cells[at] = value
+        if cells and not (declared and number == 1):
+            rows[number] = cells
+    return [("CSV", rows, remarks)]
+
+
+def read_file(stream):
+    magic = stream.read(4)
+    stream.seek(0)
+    if magic[:2] == b"PK" or magic == b"\xd0\xcf\x11\xe0":
+        return list(read_xlsx(stream))
+    return read_csv(stream.read())
+
+
 def read_xlsx(stream):
     """Yield (sheet name, {row: {column: text}}, {(row, column): remark}) per visible sheet."""
     if stream.read(4) == b"\xd0\xcf\x11\xe0":
@@ -373,15 +410,15 @@ def prepare(script, needed, workbook):
         if not cursor.fetchone()[0]:
             raise AbortScript("Another asset import is running. Wait for it to finish, then run again.")
     try:
-        return list(read_xlsx(workbook))
-    except (zipfile.BadZipFile, KeyError, ValueError, ElementTree.ParseError) as exc:
-        raise AbortScript(f"Cannot read this file: {exc}. Save it from Excel as .xlsx without a password.") from exc
+        return read_file(workbook)
+    except (zipfile.BadZipFile, KeyError, ValueError, csv.Error, ElementTree.ParseError) as exc:
+        raise AbortScript(f"Cannot read this file: {exc}. Save it from Excel as .xlsx or .csv without a password.") from exc
 
 
 class AssetImport(Script):
     class Meta:
         name = "Asset Import (one Excel file)"
-        description = "Upload the raw asset .xlsx. Creates and links everything. Commit off = preview only."
+        description = "Upload the raw asset .xlsx or .csv. Creates and links everything. Commit off = preview only."
         commit_default = False
         job_timeout = 3600
         fieldsets = (
@@ -390,7 +427,7 @@ class AssetImport(Script):
             ("Behaviour", ("update_existing", "require_ip", "copy_columns")),
         )
 
-    workbook = WorkbookVar(label="Excel file (.xlsx)", description="The original file. All visible sheets are read.")
+    workbook = WorkbookVar(label="File (.xlsx or .csv)", description="The original file. All visible sheets are read.")
     only_rack = StringVar(label="Only this rack", required=False, description="Pilot run: import one rack only")
     max_rows = IntegerVar(label="Only first N rows", required=False, min_value=1)
     default_site = StringVar(label="Default site", required=False,
@@ -797,6 +834,8 @@ class AssetImport(Script):
                         warnings.append(f"{titles[c]}: formula without a saved result, open and save the file in Excel")
                     elif remark == "long" and k in ("serial", "asset_tag", "name"):
                         warnings.append(f"{titles[c]}: long number, Excel may have changed its last digits")
+                    elif remark == "lost" and k in ("serial", "asset_tag") and r.pop(k, None):
+                        warnings.append(f"{titles[c]} {cells[c]} was shortened by Excel, its digits are lost; left empty")
                     elif remark == "date" and k not in ("support_end", "comments", "description"):
                         warnings.append(f"{titles[c]}: Excel turned this value into a date")
                     elif remark == "number" and k == "os_version" and "." in cells[c]:
@@ -900,11 +939,11 @@ def parse_prefix(text, mask=""):
 class PrefixImport(Script):
     class Meta:
         name = "Prefix Import (only the missing ones)"
-        description = "Upload the prefix .xlsx. Adds what NetBox lacks, never changes what it has. Commit off = preview."
+        description = "Upload the prefix .xlsx or .csv. Adds what NetBox lacks, never changes what it has. Commit off = preview."
         commit_default = False
         job_timeout = 1800
 
-    workbook = WorkbookVar(label="Excel file (.xlsx)", description="The whole list. Existing prefixes are skipped.")
+    workbook = WorkbookVar(label="File (.xlsx or .csv)", description="The whole list. Existing prefixes are skipped.")
     vrf = ObjectVar(model=VRF, label="VRF", required=False,
                     description="For rows whose file does not name a VRF. Empty = Global.")
 
