@@ -1,0 +1,846 @@
+"""Asset Import: ONE raw Excel file in, a linked NetBox inventory out.
+
+Upload the .xlsx as it is. The script finds the header row in every sheet, maps
+the columns, creates whatever is missing in dependency order (site, location,
+rack, manufacturer, device type, role, platform, tenant, device, management
+interface, IP) and links it. One bad row never stops the others.
+
+Leave "Commit changes" off for a preview: NetBox rolls everything back.
+Needs no extra Python packages. Written for NetBox 4.6. Version 1.3.
+"""
+
+import csv
+import datetime
+import io
+import ipaddress
+import posixpath
+import re
+import zipfile
+import zlib
+from collections import Counter
+from decimal import Decimal, InvalidOperation
+from xml.etree import ElementTree
+
+from django import forms
+from django.contrib.contenttypes.models import ContentType
+from django.core.exceptions import ValidationError
+from django.db import DatabaseError, connection, transaction
+from django.utils.text import slugify
+
+from dcim.models import (
+    Device, DeviceRole, DeviceType, Interface, Location, Manufacturer, Platform, Rack, Site,
+)
+from extras.models import CustomField, Tag
+from extras.scripts import BooleanVar, FileVar, IntegerVar, Script, StringVar
+from ipam.models import IPAddress, Prefix
+from tenancy.models import Tenant
+from utilities.exceptions import AbortScript
+
+# --------------------------------------------------------------------------
+# Edit here if a column of yours is not recognised. Case, spaces, dots and
+# underscores do not matter. If two columns of one sheet mean the same thing,
+# the name that comes first in the list wins.
+# --------------------------------------------------------------------------
+COLUMNS = {
+    "name": "name, hostname, host name, device name, device, asset name, system name, node, node name, "
+            "اسم, الاسم, اسم الجهاز, الجهاز",
+    "serial": "serial, serial number, serial no, serial num, sn, s/n, serial #, chassis serial, "
+              "سيريال, السيريال, الرقم التسلسلي, رقم تسلسلي",
+    "asset_tag": "asset tag, asset number, asset no, asset id, tag, tag number, tag no, barcode, "
+                 "رقم الاصل, رقم الأصل",
+    "site": "site, site name, data center, datacenter, data centre, dc, building, branch, "
+            "الموقع, داتا سنتر, الداتا سنتر, مركز البيانات, الفرع, المبنى",
+    "location": "location, room, hall, data hall, floor, zone room, area, الغرفة, القاعة, الدور",
+    "rack": "rack, rack name, rack number, rack no, rack id, cabinet, الراك, راك, رقم الراك, الكبينة",
+    "position": "position, rack position, u, ru, rack unit, u position, unit, start u, rack u",
+    "face": "face, rack face, side",
+    "u_height": "u height, height, height u, size u, units, ru size",
+    "manufacturer": "manufacturer, vendor, make, brand, oem, الشركة, الشركة المصنعة, المصنع",
+    "model": "model, device type, model number, model no, product, product id, pid, part number, part no, "
+             "hardware model, الموديل, موديل",
+    "role": "role, device role, function, category, type, asset type, device category, الدور الوظيفي, "
+            "النوع, نوع الجهاز, التصنيف",
+    "platform": "platform, os, operating system, os type, software, نظام التشغيل",
+    "os_version": "version, os version, software version, sw version, firmware, firmware version, "
+                  "current version, ios version, الاصدار, الإصدار",
+    "mgmt_ip": "mgmt ip, mgmt ip address, management ip, management ip address, management address, mgmt, "
+               "oob ip, عنوان الادارة, ip الادارة, primary ip, ip address, ip",
+    "status": "status, state, device status, الحالة",
+    "tenant": "tenant, owner, department, owned by, team, الادارة, الإدارة, المالك, القسم",
+    "support_end": "support end, support expiry, warranty end, warranty expiry, warranty expiration, "
+                   "warranty end date, contract end, contract expiry, support end date, "
+                   "نهاية الضمان, انتهاء الضمان",
+    "description": "description, desc, الوصف",
+    "comments": "comments, comment, notes, note, remarks, remark, ملاحظات, ملاحظة",
+}
+
+# Columns whose header contains one of these are never read into NetBox. Compared
+# without spaces or punctuation, so "User Name", "user_name" and "username" are equal.
+SECRET_WORDS = ("password", "passwd", "passphrase", "passcode", "pwd", "secret", "credential", "community", "snmp",
+                "username", "userid", "login", "psk", "presharedkey", "sharedkey", "apikey", "accesskey",
+                "privatekey", "sshkey", "encryptionkey", "authkey", "token", "كلمة المرور", "كلمة السر",
+                "الرقم السري", "اسم المستخدم", "باسورد")
+# The same, when they stand as a whole word: "TACACS Key", "Management PIN".
+SECRET_EXACT = ("user", "users", "pass", "pw", "key", "keys", "pin", "pins", "auth", "tacacs", "radius", "otp",
+                "enable", "المستخدم", "المفتاح", "السر")
+
+MAX_UPLOAD = 20 * 1024 * 1024
+MAX_UNPACKED = 300 * 1024 * 1024
+IMPORT_LOCK = 717420  # any fixed number: two imports must not run at the same time
+
+VENDORS = {
+    "Cisco": "cisco, cisco systems, cisco systems inc, cisco meraki, سيسكو",
+    "Palo Alto": "palo alto, palo alto networks, paloalto, pan, paloalto networks, بالو التو",
+    "Fortinet": "fortinet, fortigate, fortinet inc, فورتينت, فورتي نت",
+    "F5": "f5, f5 networks, f5 inc, big-ip, bigip",
+    "Juniper": "juniper, juniper networks, جونيبر",
+    "Aruba": "aruba, aruba networks, hpe aruba, aruba hpe",
+    "HPE": "hpe, hp, hewlett packard enterprise, hewlett packard",
+    "Dell": "dell, dell emc, dell technologies, dell inc",
+    "Huawei": "huawei, huawei technologies, هواوي",
+    "Arista": "arista, arista networks",
+    "Gigamon": "gigamon",
+    "APC": "apc, schneider, schneider electric",
+}
+
+STATUSES = {
+    "active": "active, up, live, production, prod, in use, online, running, operational, in service, "
+              "فعال, يعمل, شغال",
+    "offline": "offline, down, off, powered off, shutdown, not in use, مطفي, متوقف",
+    "staged": "staged, staging, ready",
+    "planned": "planned, new, ordered, مخطط",
+    "inventory": "inventory, spare, stock, in stock, store, storage, warehouse, مخزون, احتياط, مستودع",
+    "failed": "failed, faulty, broken, defective, rma, عطلان, تالف",
+    "decommissioning": "decommissioning, decommissioned, decom, retired, eol, disposed, خارج الخدمة",
+}
+
+# Only unmistakable families: (pattern, vendor, role, platform)
+MODEL_HINTS = (
+    (r"^(PA-?\d{3,4}|PA-VM)", "Palo Alto", "Firewall", "PAN OS"),
+    (r"^(FG-?\d|FORTIGATE)", "Fortinet", "Firewall", "Fortinet FortiOS"),
+    (r"^(BIG-?IP|VIPRION)", "F5", "Load Balancer", "F5 TMOS"),
+    (r"^(N[3579]K-|NEXUS)", "Cisco", None, "Cisco NX-OS"),
+    (r"^(WS-C|C9[2-6]\d\d|C8[235]\d\d|ISR|ASR)", "Cisco", None, None),
+)
+
+NOT_A_DEVICE = re.compile(
+    r"\b(sfp\+?|qsfp\w*|transceivers?|line ?cards?|licen[cs]es?|subscriptions?|smart ?net|support contract|"
+    r"power supply|power supplies|psu|fan tray|patch cord|cables?)\b", re.I)
+JUNK = {"", "-", "--", "---", "n/a", "na", "n.a", "none", "null", "nil", "tbd", "tba", "unknown", "?", "x",
+        "xx", "xxx", "#n/a", "#ref!", "#value!", "not available", "لا يوجد", "غير معروف"}
+JUNK_SERIAL = JUNK | {"0", "00000000", "123456", "same", "virtual", "vm"}
+
+
+def norm(text):
+    """Header/lookup key: lower case, punctuation and spacing ignored."""
+    text = str(text).strip().lower().replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+    return re.sub(r"[\s._\-:()\[\]*]+", " ", text).strip()
+
+
+def squash(text):
+    return re.sub(r"[\W_]+", "", str(text).lower())
+
+
+def table(mapping):
+    return {norm(alias): key for key, names in mapping.items() for alias in names.split(",")}
+
+
+COLUMN_LOOKUP, VENDOR_LOOKUP, STATUS_LOOKUP = table(COLUMNS), table(VENDORS), table(STATUSES)
+COLUMN_RANK = {norm(alias): n for names in COLUMNS.values() for n, alias in enumerate(names.split(","))}
+SECRETS = tuple(squash(norm(w)) for w in SECRET_WORDS)
+SECRETS_EXACT = tuple(squash(norm(w)) for w in SECRET_EXACT)
+
+
+def is_secret(title):
+    spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", str(title))
+    words = re.split(r"[\W_\d]+", norm(spaced))
+    return any(w in SECRETS_EXACT for w in words) or any(w in squash(norm(title)) for w in SECRETS)
+
+
+# ------------------------------- xlsx reader ------------------------------
+def local(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def col_index(ref):
+    n = 0
+    for ch in re.match(r"[A-Z]+", ref).group():
+        n = n * 26 + ord(ch) - 64
+    return n - 1
+
+
+BUILTIN_FORMATS = {1: "0", 2: "0.00", 3: "#,##0", 4: "#,##0.00", **dict.fromkeys(
+    (14, 15, 16, 17, 22, 27, 30, 36, 50, 57), "yyyy-mm-dd")}
+
+
+def is_date_format(code):
+    code = re.sub(r'"[^"]*"|\\.|\[[^\]]*\]', "", code.split(";")[0]).lower()
+    return "y" in code or ("d" in code and "m" in code)
+
+
+def number_text(raw, code="", epoch=datetime.date(1899, 12, 30)):
+    """The number as Excel shows it: dates, leading zeros and fixed decimals kept."""
+    try:
+        d = Decimal(raw)
+    except InvalidOperation:
+        return raw
+    if is_date_format(code) and 0 < d < 2958466:
+        return (epoch + datetime.timedelta(days=int(d))).isoformat()
+    if re.fullmatch(r"0{2,}", code) and d == d.to_integral_value():
+        return str(int(d)).zfill(len(code))
+    m = re.fullmatch(r"[#,]*0\.(0+)", code)
+    if m:
+        return f"{d:.{len(m.group(1))}f}"
+    if d == d.to_integral_value():
+        return str(int(d))
+    return format(Decimal(repr(float(raw))), "f")
+
+
+def read_xlsx(stream):
+    """Yield (sheet name, {row: {column: text}}, {(row, column): remark}) per visible sheet."""
+    if stream.read(4) == b"\xd0\xcf\x11\xe0":
+        raise ValueError("it is password-protected, or an old .xls")
+    stream.seek(0)
+    if not zipfile.is_zipfile(stream):
+        raise ValueError("it is not an .xlsx workbook")
+    stream.seek(0)
+    book = zipfile.ZipFile(stream)
+    if sum(i.file_size for i in book.infolist()) > MAX_UNPACKED:
+        raise ValueError("it is too large when unpacked")
+
+    def parse(path):
+        data = book.read(path)
+        if b"<!DOCTYPE" in data[:2048]:
+            raise ValueError("unexpected DOCTYPE in workbook")
+        return ElementTree.fromstring(data)
+
+    def text_of(node):
+        return "".join(t.text or "" for t in node.iter() if local(t.tag) == "t")
+
+    names = set(book.namelist())
+    strings = []
+    if "xl/sharedStrings.xml" in names:
+        for si in parse("xl/sharedStrings.xml"):
+            # skip phonetic runs
+            for ph in [c for c in si if local(c.tag) == "rPh"]:
+                si.remove(ph)
+            strings.append(text_of(si))
+    targets = {r.get("Id"): r.get("Target") for r in parse("xl/_rels/workbook.xml.rels")}
+    formats = []
+    if "xl/styles.xml" in names:
+        styles = parse("xl/styles.xml")
+        custom = {int(f.get("numFmtId")): f.get("formatCode", "") for f in styles.iter() if local(f.tag) == "numFmt"}
+        for xfs in (x for x in styles if local(x.tag) == "cellXfs"):
+            for xf in xfs:
+                n = int(xf.get("numFmtId", 0))
+                formats.append(custom.get(n) or BUILTIN_FORMATS.get(n, ""))
+    workbook = parse("xl/workbook.xml")
+    y1904 = any(local(p.tag) == "workbookPr" and p.get("date1904") in ("1", "true") for p in workbook)
+    epoch = datetime.date(1904, 1, 1) if y1904 else datetime.date(1899, 12, 30)
+    for sheet in (s for s in workbook.iter() if local(s.tag) == "sheet"):
+        if sheet.get("state", "visible") != "visible":
+            continue
+        rid = next(v for k, v in sheet.attrib.items() if local(k) == "id")
+        target = targets[rid]
+        path = target.lstrip("/") if target.startswith("/") else posixpath.normpath("xl/" + target)
+        if "worksheets" not in path or path not in names:
+            continue
+        root, rows, remarks, auto = parse(path), {}, {}, 0
+        for row in (r for r in root.iter() if local(r.tag) == "row"):
+            auto = int(row.get("r") or auto + 1)
+            cells, at = {}, -1
+            for c in row:
+                if local(c.tag) != "c":
+                    continue
+                at = col_index(c.get("r")) if c.get("r") else at + 1
+                kind = c.get("t", "n")
+                value = next((x.text or "" for x in c if local(x.tag) == "v"), "")
+                if kind == "s" and value:
+                    value = strings[int(value)]
+                elif kind == "inlineStr":
+                    value = text_of(c)
+                elif kind == "n" and value:
+                    style = int(c.get("s", 0))
+                    code = formats[style] if style < len(formats) else ""
+                    if is_date_format(code):
+                        remarks[auto, at] = "date"
+                    elif len(value.split(".")[0].lstrip("-")) > 15 or "E+" in value.upper():
+                        remarks[auto, at] = "long"
+                    elif not code or code == "General":
+                        remarks[auto, at] = "number"
+                    value = number_text(value, code, epoch)
+                elif kind != "s" and not value and any(local(x.tag) == "f" for x in c):
+                    remarks[auto, at] = "formula"
+                value = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]", "", value)
+                value = value.replace("\xa0", " ").strip()
+                if value:
+                    cells[at] = value
+            if cells:
+                rows[auto] = cells
+        # A merged "DC1" beside ten rows belongs to all ten rows.
+        for m in (x for x in root.iter() if local(x.tag) == "mergeCell"):
+            a, _, b = m.get("ref").partition(":")
+            c1, c2 = col_index(a), col_index(b or a)
+            r1, r2 = (int(re.search(r"\d+", x).group()) for x in (a, b or a))
+            value = rows.get(r1, {}).get(c1)
+            if value and c1 == c2:
+                for r in range(r1 + 1, r2 + 1):
+                    if r in rows:
+                        rows[r].setdefault(c1, value)
+        yield sheet.get("name"), rows, remarks
+
+
+def find_header(rows):
+    """The row, among the first 20, that names the most known columns."""
+    best, best_map = None, {}
+    for number in sorted(rows)[:20]:
+        best_of = {}
+        for col, text in rows[number].items():
+            key = COLUMN_LOOKUP.get(norm(text))
+            if key and not is_secret(text):
+                best_of[key] = min(best_of.get(key, (999, 0)), (COLUMN_RANK[norm(text)], col))
+        found = {col: key for key, (_, col) in best_of.items()}
+        if len(found) > len(best_map):
+            best, best_map = number, found
+    if len(best_map) >= 2 and {"name", "serial"} & set(best_map.values()):
+        return best, best_map
+    return None, {}
+
+
+def parse_date(text):
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%d-%b-%Y", "%d %b %Y", "%d-%b-%y", "%b %d, %Y"):
+        try:
+            return datetime.datetime.strptime(text.split("T")[0], fmt).date().isoformat()
+        except ValueError:
+            pass
+    return None
+
+
+def parse_unit(text):
+    """'U10', '10', '10U' -> (10, None); '10-11' -> (10, 2 units high); else (None, None)."""
+    m = re.fullmatch(r"(?:R?U)?\s*(\d+(?:\.5)?)\s*U?(?:\s*(?:-|–|to)\s*(?:R?U)?\s*(\d+)\s*U?)?", text.strip(), re.I)
+    if not m:
+        return None, None
+    first = Decimal(m.group(1))
+    if m.group(2) is None:
+        return first, None
+    last = Decimal(m.group(2))
+    return min(first, last), abs(last - first) + 1
+
+
+class WorkbookField(forms.FileField):
+    """Django keeps uploads above 2.5 MB in a temp file, which NetBox cannot hand to its worker."""
+
+    def clean(self, data, initial=None):
+        upload = super().clean(data, initial)
+        if upload:
+            if upload.size > MAX_UPLOAD:
+                raise forms.ValidationError("Over 20 MB. Remove pictures and unused sheets, or split the file.")
+            if hasattr(upload, "temporary_file_path"):
+                upload.seek(0)
+                content = upload.read()
+                upload.file.close()
+                upload.file = io.BytesIO(content)
+        return upload
+
+
+class WorkbookVar(FileVar):
+    form_field = WorkbookField
+
+
+class Reject(Exception):
+    """This row needs a person."""
+
+
+def why(exc):
+    if isinstance(exc, ValidationError):
+        if hasattr(exc, "message_dict"):
+            return "; ".join(f"{k}: {' '.join(v)}" for k, v in exc.message_dict.items())
+        return " ".join(exc.messages)
+    return str(exc).strip().splitlines()[0]
+
+
+class AssetImport(Script):
+    class Meta:
+        name = "Asset Import (one Excel file)"
+        description = "Upload the raw asset .xlsx. Creates and links everything. Commit off = preview only."
+        commit_default = False
+        job_timeout = 3600
+        fieldsets = (
+            ("File", ("workbook", "only_rack", "max_rows")),
+            ("When the file does not say", ("default_site", "default_role")),
+            ("Behaviour", ("update_existing", "require_ip", "copy_columns")),
+        )
+
+    workbook = WorkbookVar(label="Excel file (.xlsx)", description="The original file. All visible sheets are read.")
+    only_rack = StringVar(label="Only this rack", required=False, description="Pilot run: import one rack only")
+    max_rows = IntegerVar(label="Only first N rows", required=False, min_value=1)
+    default_site = StringVar(label="Default site", required=False,
+                             description="Used for rows with no site. Empty = such rows go to review.")
+    default_role = StringVar(label="Default role", default="Unclassified")
+    update_existing = BooleanVar(label="Update existing devices", default=True,
+                                 description="Filled cells overwrite NetBox. Empty cells never erase anything.")
+    require_ip = BooleanVar(label="Reject rows whose IP cannot be saved", default=False,
+                            description="Off: the device is imported and listed as missing its management IP.")
+    copy_columns = StringVar(label="Extra columns to copy to comments", required=False,
+                             description="Exact headers, separated by commas, for example: PO Number, Owner. Only these "
+                                         "are copied. Credential columns are refused.")
+
+    # ----------------------------- object helpers -------------------------
+    def make(self, klass, /, **values):
+        obj = klass(**values)
+        obj.full_clean()
+        obj.save()
+        self.made[klass._meta.verbose_name] += 1
+        return obj
+
+    def get(self, model, name, scope=None, **extra):
+        """Find by name, ignoring case/spacing/punctuation; otherwise create."""
+        scope = scope or {}
+        key = (model, squash(name), tuple(sorted((k, getattr(v, "pk", v)) for k, v in scope.items())))
+        if key in self.cache:
+            return self.cache[key]
+        obj = next((o for o in model.objects.filter(**scope) if squash(o.name) == squash(name)), None)
+        if obj is None:
+            values = {"name": name, **scope, **extra}
+            if any(f.name == "slug" for f in model._meta.fields):
+                base = slugify(name) or f"item-{zlib.crc32(name.encode())}"
+                slug, n = base[:90], 2
+                while model.objects.filter(slug=slug).exists():
+                    slug, n = f"{base[:90]}-{n}", n + 1
+                values["slug"] = slug
+            obj = self.make(model, **values)
+        self.cache[key] = obj
+        return obj
+
+    def device_type(self, vendor, model, height):
+        wanted = {squash(model), squash(f"{vendor.name} {model}")}
+        if squash(model).startswith(squash(vendor.name)):
+            wanted.add(squash(model)[len(squash(vendor.name)):])
+        key = (DeviceType, vendor.pk, squash(model))
+        if key not in self.cache:
+            obj = next((t for t in DeviceType.objects.filter(manufacturer=vendor)
+                        if squash(t.model) in wanted or (t.part_number and squash(t.part_number) in wanted)), None)
+            if obj is None:
+                slug = slugify(f"{vendor.name} {model}")[:90]
+                if DeviceType.objects.filter(slug=slug).exists():
+                    slug += "-2"
+                obj = self.make(DeviceType, manufacturer=vendor, model=model, slug=slug,
+                                u_height=height or Decimal(1))
+                if not height:
+                    self.assumed.add(f"{vendor.name} {model}")
+            self.cache[key] = obj
+        return self.cache[key]
+
+    def ensure_field(self, name, label, kind):
+        if name in self.fields_ok:
+            return
+        ctype = ContentType.objects.get_for_model(Device)
+        field = CustomField.objects.filter(name=name).first()
+        if field is None:
+            field = CustomField(name=name, label=label, type=kind)
+            field.full_clean()
+            field.save()
+            self.made["custom field"] += 1
+        elif field.type != kind:
+            raise Reject(f"custom field {name} exists with type {field.type}, this script needs {kind}")
+        if not field.object_types.filter(pk=ctype.pk).exists():
+            field.object_types.add(ctype)
+        self.fields_ok.add(name)
+
+    def find_rack(self, name, site, location, device):
+        """Two rooms may each have a rack R1, so the room decides."""
+        key = (Rack, squash(name), site.pk, location.pk if location else None)
+        if key in self.cache:
+            return self.cache[key]
+        hits = [k for k in Rack.objects.filter(site=site).select_related("location") if squash(k.name) == squash(name)]
+        if location:
+            hits = [k for k in hits if k.location_id == location.pk] or [k for k in hits if not k.location_id]
+        elif len(hits) > 1:
+            if device and device.rack in hits:
+                return device.rack
+            raise Reject(f"rack {name} exists in {len(hits)} rooms of {site}; the file must name the room")
+        self.cache[key] = hits[0] if hits else self.make(Rack, name=name, site=site, location=location)
+        return self.cache[key]
+
+    # -------------------------------- one row -----------------------------
+    def find_device(self, r, site):
+        if r.get("serial"):
+            hits = list(Device.objects.filter(serial__iexact=r["serial"])[:2])
+            if len(hits) > 1:
+                raise Reject(f"serial {r['serial']} is on more than one device in NetBox")
+            if hits:
+                return hits[0]
+        if r.get("asset_tag"):
+            hit = Device.objects.filter(asset_tag__iexact=r["asset_tag"]).first()
+            if hit:
+                if hit.serial and r.get("serial"):
+                    raise Reject(f"asset tag {r['asset_tag']} already belongs to {hit} with serial {hit.serial}")
+                return hit
+        if r.get("name"):
+            hits = list(Device.objects.filter(name__iexact=r["name"], site=site)[:2])
+            if len(hits) > 1:
+                raise Reject(f"name {r['name']} is on more than one device in {site}")
+            if hits:
+                hit = hits[0]
+                if hit.serial and r.get("serial"):
+                    raise Reject(f"name {r['name']} already exists in {site} with another serial ({hit.serial})")
+                return hit
+        return None
+
+    def import_row(self, r, extra, data, warn):
+        text = " ".join(r.get(k, "") for k in ("role", "model", "name", "description"))
+        hit = NOT_A_DEVICE.search(" ".join(r.get(k, "") for k in ("role", "model"))) or (
+            not r.get("model") and NOT_A_DEVICE.search(text))
+        if hit:
+            raise Reject(f"not a device ({hit.group()}): belongs in modules, inventory items or contracts")
+        if not r.get("name") and not r.get("serial"):
+            raise Reject("no name and no serial")
+
+        serial = r.get("serial", "").lower()
+        if serial and serial in self.seen_serials:
+            raise Reject(f"serial {r['serial']} repeated in the file, first at {self.seen_serials[serial]}")
+
+        site_name = r.get("site") or data["default_site"]
+        if not site_name:
+            raise Reject("no site / data center")
+        site = self.get(Site, site_name)
+        device = self.find_device(r, site)
+        if device and not data["update_existing"]:
+            return device, "unchanged"
+
+        # vendor / type / role
+        model = r.get("model", "")
+        bare = re.sub(r"^(cisco|palo ?alto|fortinet|f5)\s+", "", model, flags=re.I)
+        hint = next((h for h in MODEL_HINTS if re.match(h[0], bare, re.I)), (None,) * 4)
+        vendor_name = r.get("manufacturer") or hint[1] or ""
+        vendor_name = VENDOR_LOOKUP.get(norm(vendor_name), vendor_name)
+        position, span = parse_unit(r["position"]) if r.get("position") else (None, None)
+        if r.get("position") and position is None:
+            warn(f"rack unit '{r['position']}' not understood, ignored")
+        dtype = None
+        if model and vendor_name:
+            height = span
+            if r.get("u_height"):
+                m = re.search(r"\d+(\.5)?", r["u_height"])
+                height = Decimal(m.group()) if m else span
+            dtype = self.device_type(self.get(Manufacturer, vendor_name), model, height)
+            if height and dtype.u_height != height:
+                warn(f"file says {height}U, device type {dtype.model} is {dtype.u_height}U")
+        elif device is None:
+            raise Reject("no model" if not model else f"no manufacturer for model {model}")
+
+        role = None
+        if r.get("role") or device is None:
+            role_name = r.get("role") or hint[2]
+            if not role_name:
+                role_name = data["default_role"] or "Unclassified"
+                warn(f"no role, set to {role_name}")
+            role = self.get(DeviceRole, role_name, color="9e9e9e")
+
+        values = {"site": site, "device_type": dtype, "role": role, "name": r.get("name"),
+                  "serial": r.get("serial"), "asset_tag": r.get("asset_tag")}
+        platform = r.get("platform") or (hint[3] if device is None or not device.platform else None)
+        if platform:
+            # "NX-OS" in the file is the same thing as an existing "Cisco NX-OS".
+            full = f"{vendor_name} {platform}"
+            known = next((p for p in Platform.objects.all() if squash(p.name) == squash(full)), None)
+            values["platform"] = known or self.get(Platform, platform)
+        if r.get("tenant"):
+            values["tenant"] = self.get(Tenant, r["tenant"])
+        if r.get("description"):
+            values["description"] = r["description"][:200]
+        if r.get("status"):
+            status = STATUS_LOOKUP.get(norm(r["status"]))
+            if status:
+                values["status"] = status
+            else:
+                warn(f"status '{r['status']}' not recognised, " + ("left as is" if device else "set to active"))
+
+        # room / rack / unit
+        location = self.get(Location, r["location"], {"site": site}) if r.get("location") else None
+        rack = None
+        if r.get("rack"):
+            rack = self.find_rack(r["rack"], site, location, device)
+            if location and not rack.location_id:
+                warn(f"rack {rack} has no room in NetBox, so {location} was not set")
+            location = rack.location
+        if location:
+            values["location"] = location
+        face = None
+        if rack:
+            values["rack"] = rack
+            face = "rear" if "rear" in r.get("face", "").lower() else "front"
+        else:
+            position = None
+        custom = {}
+        if r.get("os_version"):
+            self.ensure_field("os_version", "OS Version", "text")
+            custom["os_version"] = r["os_version"]
+        if r.get("support_end"):
+            date = parse_date(r["support_end"])
+            if date:
+                self.ensure_field("support_end", "Support End", "date")
+                custom["support_end"] = date
+            else:
+                warn(f"support date '{r['support_end']}' not readable")
+
+        # write
+        new = device is None
+        if new:
+            device = Device(status="active")
+        else:
+            device.snapshot()
+        before = None if new else self.fingerprint(device)
+        if not new and device.site_id != site.pk:
+            device.location = device.rack = device.position = None
+            device.face = ""
+        for field, value in values.items():
+            if value not in (None, ""):
+                setattr(device, field, value)
+        if rack and not new and before["rack"] != rack.pk:
+            # Moved to another rack: the old room and unit no longer apply.
+            device.location, device.position, device.face = rack.location, None, ""
+        for field, value in custom.items():
+            device.custom_field_data[field] = value
+        if new or not device.comments:
+            notes = [r["comments"]] if r.get("comments") else []
+            if extra:
+                notes += ["**From the asset file**", "\n".join(f"- {k}: {v}" for k, v in extra.items())]
+            if notes:
+                device.comments = "\n\n".join(notes)
+        if position is not None:
+            old = (device.position, device.face)
+            device.position, device.face = position, face
+            try:
+                device.full_clean()
+            except ValidationError as exc:
+                if not set(getattr(exc, "message_dict", {})) & {"position", "face"}:
+                    raise
+                device.position, device.face = old
+                kept = f"kept U{old[0]}" if old[0] else "unit left empty"
+                warn(f"U{position} in rack {rack} not usable ({why(exc)}); {kept}")
+        device.full_clean()
+        changed = new or self.fingerprint(device) != before
+        if changed:
+            device.save()
+        if new:
+            self.made["device"] += 1
+            device.tags.add(self.tag)
+
+        if r.get("mgmt_ip"):
+            made = self.made.copy()
+            try:
+                with transaction.atomic():
+                    changed = self.set_ip(device, r["mgmt_ip"], warn) or changed
+            except (Reject, ValidationError, DatabaseError, ValueError) as exc:
+                self.made = made
+                self.ip_failed += 1
+                reason = f"NO MANAGEMENT IP: {r['mgmt_ip']} not saved, {why(exc)}"
+                if data["require_ip"]:
+                    raise Reject(reason) from exc
+                warn(reason)
+            else:
+                self.ip_new += self.made["IP address"] - made["IP address"]
+                self.ip_ok += 1
+        if serial:
+            self.seen_serials[serial] = self.where
+        if not new and changed:
+            after = self.fingerprint(device)
+            self.diff = ", ".join(k for k in after if after[k] != before[k]) or "management IP"
+        return device, "created" if new else "updated" if changed else "unchanged"
+
+    @staticmethod
+    def fingerprint(d):
+        fields = ("site", "location", "rack", "device_type", "role", "platform", "tenant")
+        out = {f: getattr(d, f + "_id") for f in fields}
+        out.update({f: str(getattr(d, f) or "") for f in
+                    ("name", "serial", "asset_tag", "status", "face", "description", "comments")})
+        out["position"] = float(d.position) if d.position is not None else None
+        out["cf"] = {k: str(v) for k, v in d.custom_field_data.items() if v not in (None, "")}
+        return out
+
+    def set_ip(self, device, text, warn):
+        text = re.split(r"[\s,;]+", text.strip())[0]
+        iface = ipaddress.ip_interface(text)
+        host = str(iface.ip)
+        if self.seen_ips.get(host, device.pk) != device.pk:
+            raise Reject("another row of the file has the same address")
+        parents = Prefix.objects.filter(vrf__isnull=True, prefix__net_contains_or_equals=host)
+        parent = max(parents, key=lambda p: p.prefix.prefixlen, default=None)
+        ip = IPAddress.objects.filter(vrf__isnull=True, address__net_host=host).first()
+        if ip and ip.assigned_object_id:
+            holder = getattr(ip.assigned_object, "device", None) or ip.assigned_object
+            if holder != device:
+                raise Reject(f"it already belongs to {holder}")
+        port = ip.assigned_object if ip and ip.assigned_object_id else None
+        if port is None:
+            port = (device.interfaces.filter(mgmt_only=True).first()
+                    or device.interfaces.filter(name__in=("mgmt0", "mgmt", "management")).first()
+                    or self.make(Interface, device=device, name="mgmt0", type="other", mgmt_only=True))
+        done = bare = False
+        if parent is None:
+            self.no_prefix.add(str(ipaddress.ip_network(f"{host}/{24 if iface.version == 4 else 64}", strict=False)))
+        if ip is None:
+            length = iface.network.prefixlen
+            if "/" not in text:
+                length = parent.prefix.prefixlen if parent else iface.ip.max_prefixlen
+                bare = not parent
+            ip = self.make(IPAddress, address=f"{host}/{length}", assigned_object=port,
+                           tenant=(parent.tenant if parent and parent.tenant_id else device.tenant))
+            ip.tags.add(self.tag)
+            done = True
+        elif not ip.assigned_object_id:
+            ip.snapshot()
+            ip.assigned_object = port
+            ip.full_clean()
+            ip.save()
+            done = True
+        slot = f"primary_ip{ip.family}"
+        if getattr(device, slot + "_id") != ip.pk:
+            device.refresh_from_db()
+            old = getattr(device, slot)
+            device.snapshot()
+            setattr(device, slot, ip)
+            device.full_clean()
+            device.save()
+            if old:
+                warn(f"management IP changed to {ip}; the old {old} is still on the device, remove it if unused")
+            done = True
+        self.no_mask += bare
+        self.seen_ips[host] = device.pk
+        return done
+
+    # --------------------------------- run --------------------------------
+    def run(self, data, commit):
+        self.cache, self.made, self.fields_ok = {}, Counter(), set()
+        self.seen_serials, self.seen_ips, self.assumed, self.no_mask = {}, {}, set(), 0
+        self.ip_ok, self.ip_new, self.ip_failed, self.no_prefix = 0, 0, 0, set()
+        self.where = self.diff = ""
+        for key, value in (("default_site", ""), ("require_ip", False), ("copy_columns", "")):
+            data.setdefault(key, value)
+        # A script runs with full rights, so check that the person has them too.
+        needed = [f"dcim.{a}_{m}" for m in ("device", "interface") for a in ("add", "change")] + [
+            "ipam.add_ipaddress", "ipam.change_ipaddress", "tenancy.add_tenant", "extras.add_customfield",
+            "extras.add_tag"] + [f"dcim.add_{m}" for m in (
+                "site", "location", "rack", "manufacturer", "devicetype", "devicerole", "platform")]
+        user = getattr(getattr(self, "request", None), "user", None)
+        missing = [p for p in needed if user and not user.has_perm(p)]
+        if missing:
+            raise AbortScript("Your account may not make these changes, nothing was done. Missing: "
+                              + ", ".join(missing))
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", [IMPORT_LOCK])
+            if not cursor.fetchone()[0]:
+                raise AbortScript("Another asset import is running. Wait for it to finish, then run again.")
+        try:
+            sheets = list(read_xlsx(data["workbook"]))
+        except (zipfile.BadZipFile, KeyError, ValueError, ElementTree.ParseError) as exc:
+            raise AbortScript(f"Cannot read this file: {exc}. Save it from Excel as .xlsx without a password.") from exc
+        self.tag = Tag.objects.filter(slug="asset-import").first() or self.make(
+            Tag, name="asset-import", slug="asset-import", color="2196f3")
+
+        result, review, notes, taken, numeric = Counter(), [], [], 0, set()
+        asked, present = set(), set()
+        for sheet, rows, remarks in sheets:
+            head, columns = find_header(rows)
+            if head is None:
+                if rows:
+                    self.log_warning(f"Sheet **{sheet}** skipped: no header row with a name or serial column.")
+                continue
+            titles = rows[head]
+            secret = [c for c, t in titles.items() if is_secret(t)]
+            spare = {c: t for c, t in titles.items() if c not in columns and c not in secret}
+            wanted = {norm(t) for t in (data["copy_columns"] or "").split(",") if t.strip()}
+            copied = {c: t for c, t in spare.items() if norm(t) in wanted}
+            asked.update(wanted)
+            present.update(norm(t) for t in copied.values())
+            self.log_info(f"Sheet **{sheet}**, header on row {head}: " +
+                          ", ".join(f"{titles[c]} → `{k}`" for c, k in sorted(columns.items())))
+            twins = {c: next(titles[x] for x, k in columns.items() if k == COLUMN_LOOKUP[norm(t)])
+                     for c, t in spare.items() if COLUMN_LOOKUP.get(norm(t)) in columns.values()}
+            if twins:
+                self.log_warning("Two columns with the same meaning, not used: " + ", ".join(
+                    f"**{titles[c]}** (using **{used}**)" for c, used in twins.items()))
+            if copied:
+                self.log_info("Copied to comments: " + ", ".join(copied.values()))
+            ignored = [t for c, t in spare.items() if c not in copied and c not in twins]
+            if ignored:
+                self.log_info("Not mapped, ignored: " + ", ".join(ignored))
+            if secret:
+                self.log_warning("Never imported (credentials): " + ", ".join(titles[c] for c in secret))
+
+            for number in sorted(n for n in rows if n > head):
+                cells = rows[number]
+                r = {k: re.sub(r"\s+", " ", cells[c]) for c, k in columns.items() if c in cells
+                     and cells[c].lower() not in (JUNK_SERIAL if k in ("serial", "asset_tag") else JUNK)}
+                if not r or all(norm(cells.get(c, "")) == norm(titles[c]) for c in columns):
+                    continue
+                if r.get("serial"):
+                    r["serial"] = r["serial"].replace(" ", "")
+                if data.get("only_rack") and squash(r.get("rack", "")) != squash(data["only_rack"]):
+                    continue
+                if data.get("max_rows") and taken >= data["max_rows"]:
+                    break
+                taken += 1
+                self.where = f"{sheet} row {number}"
+                extra = {t: cells[c] for c, t in copied.items() if c in cells and cells[c].lower() not in JUNK}
+                warnings, label = [], r.get("name") or r.get("serial") or "?"
+                for c, k in columns.items():
+                    remark = remarks.get((number, c))
+                    if remark == "formula":
+                        warnings.append(f"{titles[c]}: formula without a saved result, open and save the file in Excel")
+                    elif remark == "long" and k in ("serial", "asset_tag", "name"):
+                        warnings.append(f"{titles[c]}: long number, Excel may have changed its last digits")
+                    elif remark == "date" and k not in ("support_end", "comments", "description"):
+                        warnings.append(f"{titles[c]}: Excel turned this value into a date")
+                    elif remark == "number" and k == "os_version" and "." in cells[c]:
+                        numeric.add(titles[c])
+                made = self.made.copy()
+                try:
+                    with transaction.atomic():
+                        device, outcome = self.import_row(r, extra, data, warnings.append)
+                except (Reject, ValidationError, DatabaseError) as exc:
+                    # The savepoint undid this row, so forget what it had created.
+                    self.cache.clear()
+                    self.fields_ok.clear()
+                    self.made = made
+                    result["needs review"] += 1
+                    review.append((sheet, number, r.get("name", ""), r.get("serial", ""), why(exc)))
+                    self.log_failure(f"{self.where} **{label}**: {why(exc)}")
+                    continue
+                result[outcome] += 1
+                for w in warnings:
+                    notes.append((sheet, number, r.get("name", ""), r.get("serial", ""), w))
+                if outcome == "updated":
+                    outcome += f" ({self.diff})"
+                line = f"{self.where} **{label}**: {outcome}" + ("; " + "; ".join(warnings) if warnings else "")
+                (self.log_warning if warnings else self.log_success)(line, obj=device if commit else None)
+
+        if self.assumed:
+            self.log_warning("Height assumed 1U, check these new device types: " + ", ".join(sorted(self.assumed)))
+        if asked - present:
+            self.log_warning("Asked to copy, but refused or not in the file: " + ", ".join(sorted(asked - present)))
+        if numeric:
+            self.log_warning(f"Column {', '.join(sorted(numeric))} holds numbers, not text: a version 10.10 typed that "
+                             "way reaches NetBox as 10.1. Format the column as Text in Excel and retype such cells.")
+        if self.no_mask:
+            self.log_warning(f"{self.no_mask} management IPs saved with a single-host mask: no mask in the file "
+                             "and no parent prefix.")
+        if self.no_prefix:
+            self.log_warning("No prefix in NetBox covers these management networks. Add the prefixes first, then run "
+                             "again: " + ", ".join(sorted(self.no_prefix)))
+        if self.ip_ok or self.ip_failed:
+            (self.log_failure if self.ip_failed else self.log_info)(
+                f"Management IPs: {self.ip_ok} in place ({self.ip_new} new), **{self.ip_failed} rows NOT saved**")
+        self.log_info(f"**{taken} rows** → " + ", ".join(f"{v} {k}" for k, v in result.items()))
+        self.log_info("New objects: " + (", ".join(f"{v} {k}" for k, v in self.made.items()) or "none"))
+        if not commit:
+            self.log_warning("PREVIEW ONLY. Nothing was saved. Tick **Commit changes** to import.")
+
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(("result", "sheet", "row", "name", "serial", "reason"))
+        writer.writerows(("NOT IMPORTED", *x) for x in review)
+        writer.writerows(("imported, check", *x) for x in notes)
+        return out.getvalue()
