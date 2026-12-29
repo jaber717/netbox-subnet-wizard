@@ -6,7 +6,7 @@ rack, manufacturer, device type, role, platform, tenant, device, management
 interface, IP) and links it. One bad row never stops the others.
 
 Leave "Commit changes" off for a preview: NetBox rolls everything back.
-Needs no extra Python packages. Written for NetBox 4.6. Version 1.5.
+Needs no extra Python packages. Written for NetBox 4.6. Version 1.6.
 """
 
 import csv
@@ -954,7 +954,8 @@ class PrefixImport(Script):
                 self.names[model].setdefault(squash(obj.name), obj)
         return self.names[model].get(squash(name))
 
-    def columns_of(self, rows):
+    @staticmethod
+    def columns_of(rows):
         head, columns = find_header(rows, PREFIX_LOOKUP, PREFIX_RANK, ("prefix",), 1)
         if head is not None:
             return head, columns
@@ -1082,4 +1083,136 @@ class PrefixImport(Script):
         writer = csv.writer(out)
         writer.writerow(("result", "sheet", "row", "prefix", "detail"))
         writer.writerows(rows_out)
+        return out.getvalue()
+
+
+class PrefixCheck(Script):
+    class Meta:
+        name = "Prefix Check (read only)"
+        description = "Finds duplicate, overlapping and mistyped prefixes. Changes nothing, with or without Commit."
+        commit_default = False
+        job_timeout = 900
+
+    workbook = WorkbookVar(label="File (.xlsx or .csv)", required=False,
+                           description="Optional: your prefix list, to compare it with NetBox.")
+
+    def report(self, kind, title, lines, log):
+        """One heading with a count, then one line per finding."""
+        if not lines:
+            self.log_success(f"**{title}**: none")
+            return
+        log(f"**{title}**: {len(lines)}")
+        for prefix, detail in lines:
+            log(f"{prefix}: {detail}")
+            self.rows.append((kind, prefix, re.sub(r"[*`]", "", detail)))
+
+    def run(self, data, commit):
+        self.rows = []
+        user = getattr(getattr(self, "request", None), "user", None)
+        if user and not user.has_perm("ipam.view_prefix"):
+            raise AbortScript("Your account may not view prefixes.")
+        prefixes = list(Prefix.objects.select_related("vrf"))
+        groups = {}
+        for p in prefixes:
+            groups.setdefault(p.vrf, []).append((ipaddress.ip_network(str(p.prefix.cidr)), p))
+        self.log_info("Checked: " + (", ".join(f"{len(v)} in {k or 'Global'}" for k, v in groups.items()) or "nothing"))
+
+        def say(p):
+            return p.description or "no description"
+
+        # 1. the same prefix twice in one VRF
+        twice = []
+        for vrf, items in groups.items():
+            for net, n in Counter(net for net, _ in items).items():
+                if n > 1:
+                    twice.append((str(net), f"{n} times in {vrf or 'Global'}: "
+                                  + " / ".join(say(p) for x, p in items if x == net)))
+        self.report("DUPLICATE", "1. Same prefix entered twice", twice, self.log_failure)
+
+        # 2. a prefix inside another one that is not a container
+        inside = {}
+        for items in groups.values():
+            stack = []
+            for net, p in sorted(items, key=lambda x: (x[0].version, x[0].network_address, x[0].prefixlen)):
+                while stack and not (stack[-1][0].version == net.version and net.subnet_of(stack[-1][0])):
+                    stack.pop()
+                if stack and stack[-1][0] != net and stack[-1][1].status != "container":
+                    inside.setdefault(stack[-1][1].pk, (stack[-1][1], []))[1].append((net, p))
+                stack.append((net, p))
+        self.report("OVERLAP", "2. Subnets inside a prefix that is not a Container", [
+            (str(parent.prefix), f"({say(parent)}) holds " + ", ".join(f"{net} ({say(p)})" for net, p in children))
+            for parent, children in inside.values()], self.log_warning)
+
+        # 3. one VLAN name on two different prefixes: usually a typing mistake
+        names = {}
+        for p in prefixes:
+            for part in p.description.split(";"):
+                m = re.search(r"\bVLAN\s*(\d+)\s*\|\s*(.+)$", part.strip(), re.I)
+                if m:
+                    names.setdefault((m.group(1), squash(m.group(2))), {})[p.pk] = p
+        pairs = {}
+        for found in names.values():
+            if len({str(p.prefix) for p in found.values()}) > 1:
+                pairs[tuple(sorted(found))] = found
+        self.report("SAME VLAN AND NAME", "3. Same VLAN and name on different prefixes", [
+            (" and ".join(str(p.prefix) for p in found.values()), " / ".join(dict.fromkeys(
+                say(p) for p in found.values()))) for found in pairs.values()], self.log_warning)
+
+        # 4. address space that is not private
+        shared = ipaddress.ip_network("100.64.0.0/10")
+        public = [(net, p) for items in groups.values() for net, p in items
+                  if not net.is_private and not (net.version == 4 and net.subnet_of(shared))]
+        self.report("PUBLIC", "4. Public address space, confirm that it is yours", [
+            (str(net), say(p)) for net, p in public
+            if not any(o != net and o.version == net.version and net.subnet_of(o) for o, _ in public)], self.log_warning)
+
+        # 5. against the file
+        if data.get("workbook"):
+            try:
+                sheets = read_file(data["workbook"])
+            except (zipfile.BadZipFile, KeyError, ValueError, csv.Error, ElementTree.ParseError) as exc:
+                raise AbortScript(f"Cannot read this file: {exc}.") from exc
+            listed, unread = {}, []
+            for sheet, rows, _remarks in sheets:
+                head, columns = PrefixImport.columns_of(rows)
+                back = {k: c for c, k in columns.items()}
+                for number in sorted(n for n in rows if head is not None and n > head):
+                    value = rows[number].get(back["prefix"], "")
+                    if value.lower() in JUNK:
+                        continue
+                    try:
+                        net = parse_prefix(value, rows[number].get(back.get("mask"), ""))[0]
+                        listed.setdefault(net, number)
+                    except ValueError as exc:
+                        unread.append((value, f"row {number}: {exc}"))
+            if not listed:
+                raise AbortScript("No prefix column was found in this file.")
+            have = {net for items in groups.values() for net, _ in items}
+            extra = []
+            for items in groups.values():
+                for net, p in sorted(items, key=lambda x: (x[0].version, x[0])):
+                    if net in listed:
+                        continue
+                    same = [f for f in listed if f.version == net.version and f.network_address == net.network_address]
+                    near = [f for f in listed if f.version == net.version and f.overlaps(net)]
+                    if same:
+                        note = "**DIFFERENT MASK**, the file has " + ", ".join(f"{f} (row {listed[f]})" for f in same)
+                    elif any(net.subnet_of(f) for f in near):
+                        note = "inside " + ", ".join(f"{f} (row {listed[f]})" for f in near) + " of the file"
+                    elif near:
+                        note = f"covers {len(near)} prefixes of the file"
+                    else:
+                        note = "nothing like it in the file"
+                    extra.append((str(net), f"{note}. NetBox: {say(p)}, {p.status}"))
+            self.report("NOT IN FILE", "5. In NetBox, not in the file", extra, self.log_warning)
+            self.report("NOT IN NETBOX", "6. In the file, not in NetBox", [
+                (str(f), f"row {n}") for f, n in listed.items() if f not in have], self.log_failure)
+            if unread:
+                self.report("UNREADABLE", "7. Rows of the file that could not be read", unread, self.log_failure)
+        self.log_info("**Summary**: " + (", ".join(f"{n} {k}" for k, n in Counter(
+            k for k, *_ in self.rows).items()) or "no findings") + ". Nothing was changed.")
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(("finding", "prefix", "detail"))
+        writer.writerows(self.rows)
         return out.getvalue()
