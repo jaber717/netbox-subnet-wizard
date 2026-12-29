@@ -6,7 +6,7 @@ rack, manufacturer, device type, role, platform, tenant, device, management
 interface, IP) and links it. One bad row never stops the others.
 
 Leave "Commit changes" off for a preview: NetBox rolls everything back.
-Needs no extra Python packages. Written for NetBox 4.6. Version 1.6.
+Needs no extra Python packages. Written for NetBox 4.6. Version 1.7.
 """
 
 import csv
@@ -32,7 +32,7 @@ from dcim.models import (
 )
 from extras.models import CustomField, Tag
 from extras.scripts import BooleanVar, FileVar, IntegerVar, ObjectVar, Script, StringVar
-from ipam.models import VRF, IPAddress, Prefix, Role
+from ipam.models import VLAN, VRF, IPAddress, Prefix, Role, VLANGroup
 from tenancy.models import Tenant
 from utilities.exceptions import AbortScript
 
@@ -398,8 +398,8 @@ def why(exc):
     return str(exc).strip().splitlines()[0]
 
 
-def prepare(script, needed, workbook):
-    """Checks shared by both scripts, then the sheets of the workbook."""
+def guard(script, needed):
+    """The person has the rights, and no other import is running."""
     # A script runs with full rights, so check that the person has them too.
     user = getattr(getattr(script, "request", None), "user", None)
     missing = [p for p in needed if user and not user.has_perm(p)]
@@ -409,6 +409,10 @@ def prepare(script, needed, workbook):
         cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", [IMPORT_LOCK])
         if not cursor.fetchone()[0]:
             raise AbortScript("Another asset import is running. Wait for it to finish, then run again.")
+
+
+def prepare(script, needed, workbook):
+    guard(script, needed)
     try:
         return read_file(workbook)
     except (zipfile.BadZipFile, KeyError, ValueError, csv.Error, ElementTree.ParseError) as exc:
@@ -1215,4 +1219,133 @@ class PrefixCheck(Script):
         writer = csv.writer(out)
         writer.writerow(("finding", "prefix", "detail"))
         writer.writerows(self.rows)
+        return out.getvalue()
+
+
+class VlanMatch(Script):
+    """Reads 'ZONE | VLAN 101 | NAME ; ZONE2 | VLAN 101 | NAME' from each prefix description."""
+
+    class Meta:
+        name = "VLAN Match (link each subnet to its VLAN)"
+        description = ("Reads the VLAN from each prefix description, creates missing VLANs in a group per zone, and links "
+                       "them. Commit off = preview.")
+        commit_default = False
+        job_timeout = 1800
+
+    @staticmethod
+    def read(description):
+        """-> list of (zone, vid, name) in the order written."""
+        found = []
+        for entry in description.split(";"):
+            parts = [x.strip() for x in entry.split("|")]
+            at = next((i for i, x in enumerate(parts) if re.fullmatch(r"VLAN\s*\d+", x, re.I)), None)
+            if at is not None:
+                name = " | ".join(x for x in parts[at + 1:] if x)
+                found.append((parts[at - 1] if at else "", int(re.search(r"\d+", parts[at]).group()), name))
+        return found
+
+    def group(self, zone):
+        key = squash(zone)
+        if key not in self.groups:
+            slug, n = slugify(zone)[:90] or f"zone-{zlib.crc32(zone.encode())}", 2
+            while VLANGroup.objects.filter(slug=slug).exists():
+                slug, n = f"{slugify(zone)[:90]}-{n}", n + 1
+            obj = VLANGroup(name=zone, slug=slug)
+            obj.full_clean()
+            obj.save()
+            self.groups[key] = obj
+            self.made["VLAN groups"] += 1
+        return self.groups[key]
+
+    def vlan(self, zone, vid, name, warn):
+        if not 1 <= vid <= 4094:
+            raise Reject(f"VLAN {vid} is not a valid number")
+        group = self.group(zone)
+        vlan = VLAN.objects.filter(group=group, vid=vid).first()
+        if vlan:
+            base = re.sub(rf"-{vid}$", "", vlan.name)
+            if name and squash(name) not in (squash(vlan.name), squash(base)):
+                warn(f"VLAN {vid} in {zone} has two names: '{vlan.name}' (kept) and '{name}'")
+            return vlan
+        title = (name or f"VLAN-{vid}")[:58]
+        if VLAN.objects.filter(group=group, name=title).exists():
+            title = f"{title}-{vid}"  # one name on several VLANs; NetBox wants names unique in a group
+        vlan = VLAN(group=group, vid=vid, name=title, status="active")
+        vlan.full_clean()
+        vlan.save()
+        vlan.tags.add(self.tag)
+        self.made["VLANs"] += 1
+        return vlan
+
+    def run(self, data, commit):
+        guard(self, ["ipam.add_vlan", "ipam.add_vlangroup", "ipam.change_prefix", "extras.add_tag"])
+        self.made = Counter()
+        self.groups = {squash(g.name): g for g in VLANGroup.objects.all()}
+        self.tag = Tag.objects.filter(slug="vlan-match").first()
+        if not self.tag:
+            self.tag = Tag(name="vlan-match", slug="vlan-match", color="ff9800")
+            self.tag.full_clean()
+            self.tag.save()
+        count, rows, without, users = Counter(), [], [], {}
+        for prefix in Prefix.objects.select_related("vlan", "vlan__group"):
+            found = self.read(prefix.description)
+            if not found:
+                if prefix.vlan_id:
+                    count["already linked"] += 1
+                else:
+                    without.append(prefix)
+                continue
+            warnings, made, groups = [], self.made.copy(), dict(self.groups)
+            try:
+                with transaction.atomic():
+                    if any(not zone for zone, _, _ in found):
+                        raise Reject("the description has a VLAN but no zone before it")
+                    vlans = list(dict.fromkeys(self.vlan(*x, warnings.append) for x in found))
+                    if prefix.vlan_id and prefix.vlan not in vlans:
+                        raise Reject(f"already linked to {prefix.vlan} in {prefix.vlan.group or 'no group'}, left as is")
+                    outcome = "already linked"
+                    if not prefix.vlan_id:
+                        prefix.snapshot()
+                        prefix.vlan = vlans[0]
+                        prefix.full_clean()
+                        prefix.save()
+                        outcome = "linked"
+            except (Reject, ValidationError, DatabaseError) as exc:
+                self.made, self.groups = made, groups
+                count["to review"] += 1
+                rows.append(("TO REVIEW", prefix.prefix, "", "", why(exc)))
+                self.log_failure(f"**{prefix.prefix}**: {why(exc)}")
+                continue
+            for v in vlans:
+                users.setdefault(v, []).append(str(prefix.prefix))
+            count[outcome] += 1
+            main = prefix.vlan
+            also = [f"{v.vid} in {v.group}" for v in vlans if v != main]
+            note = "; ".join(([f"also VLAN {', '.join(also)}"] if also else []) + warnings)
+            rows.append((outcome, prefix.prefix, f"{main.vid} {main.name}", main.group, note))
+            if outcome == "linked" or warnings:
+                (self.log_warning if warnings else self.log_success)(
+                    f"**{prefix.prefix}** → VLAN {main.vid} {main.name} ({main.group})" + (f"; {note}" if note else ""),
+                    obj=prefix if commit else None)
+        many = {v: p for v, p in users.items() if len(p) > 1}
+        if many:
+            self.log_warning(f"**One VLAN with several subnets**: {len(many)}. Normal for a secondary subnet, "
+                             "otherwise a mistake.")
+            for v, p in many.items():
+                self.log_warning(f"VLAN {v.vid} {v.name} ({v.group}): {', '.join(p)}")
+                rows.append(("SEVERAL SUBNETS", ", ".join(p), f"{v.vid} {v.name}", v.group, ""))
+        if without:
+            self.log_info(f"**No VLAN in the description**: {len(without)}")
+            for p in without:
+                self.log_info(f"{p.prefix}: {p.description or 'no description'}")
+                rows.append(("no VLAN", p.prefix, "", "", p.description))
+            count["without a VLAN"] = len(without)
+        self.log_info("New: " + (", ".join(f"{n} {k}" for k, n in self.made.items()) or "nothing"))
+        self.log_info("**Result**: " + ", ".join(f"{n} {k}" for k, n in count.items()))
+        if not commit:
+            self.log_warning("PREVIEW ONLY. Nothing was saved. Tick **Commit changes** to link them.")
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(("result", "prefix", "vlan", "group", "note"))
+        writer.writerows(rows)
         return out.getvalue()
