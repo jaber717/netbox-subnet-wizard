@@ -1,0 +1,11 @@
+﻿Endpoint ID,Service,Service ID,Service status,Criticality,Service description,Environment,Site,Endpoint status,Public IP,Public VRF,Protocol,Public port,FQDN,URL path,NAT,Internal IP,Internal VRF,Internal port,Load balancer,NAT rule,Virtual server,WAF policy,Last verified,Endpoint description
+,Citizen Portal,APP-001,,critical,,Production,DC1,,198.51.100.10,,,443,portal.example.sa,,,10.10.5.10,,8443,yes,,,,,
+,Citizen Portal,,,,,Production,DC1,,203.0.113.10,,,443,portal.example.sa,,,10.10.5.10,,8443,yes,,,,,
+,Citizen Portal,,,,,DR,DC2,standby,192.0.2.10,,,443,portal.example.sa,,,10.30.5.10,,8443,yes,,,,,
+,Payments,,,critical,,Production,DC1,,198.51.100.11,,,443,api.example.sa,/payments,,10.10.5.11,,,yes,,,,,
+,Identity,,,critical,,Production,DC1,,198.51.100.11,,,443,api.example.sa,/identity,,10.10.5.11,,,yes,,,,,
+,File Exchange,,,medium,,Production,DC1,,198.51.100.12,,,8000-8100,,,,10.10.5.13,,9000-9100,,,,,,
+,Partner VPN,,,high,,Production,DC1,,198.51.100.13,,any,,,,1:1,10.10.5.14,,,,,,,,
+,Public DNS,,,high,,Centralized,DC1,,192.0.2.140,,udp,53,,,none,,,,,,,,,
+,Public DNS,,,,,Centralized,DC1,,192.0.2.140,,tcp,53,,,none,,,,,,,,,
+,Test Portal,,,low,,Dev,,planned,192.0.2.201,,,443,*.dev.example.sa,,,,,,,,,,,
